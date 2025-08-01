@@ -18,3 +18,23 @@ sleepy
 angry
 high
 shout
+
+<laugh>, <chuckle>, <sigh>, <cough>, <sniffle>, <groan>, <yawn>, <gasp>
+
+<laugh>
+
+<giggle>
+
+<chuckle>
+
+<sigh>
+
+<cough>
+
+<sniffle>
+
+<groan>
+
+<yawn>
+
+<gasp>

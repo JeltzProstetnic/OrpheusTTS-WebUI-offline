@@ -7,26 +7,36 @@ import sys
 import logging
 
 # Set environment variables to control vLLM
-os.environ["VLLM_MAX_MODEL_LEN"] = "100000"
-os.environ["VLLM_GPU_MEMORY_UTILIZATION"] = "0.9"
+os.environ["VLLM_MAX_MODEL_LEN"] = "16384"
+os.environ["VLLM_GPU_MEMORY_UTILIZATION"] = "0.95"
 os.environ["VLLM_DISABLE_LOGGING"] = "1"
 os.environ["VLLM_NO_USAGE_STATS"] = "1"
 os.environ["VLLM_DO_NOT_TRACK"] = "1"
 os.environ["GRADIO_ANALYTICS_ENABLED"] = "0"
 
+# Force offline mode for all components
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
+os.environ["HF_DATASETS_OFFLINE"] = "1"
+os.environ["WANDB_DISABLED"] = "true"
+os.environ["COMET_MODE"] = "disabled"
+
+# Disable internet connectivity checks
+os.environ["CURL_CA_BUNDLE"] = ""
+os.environ["REQUESTS_CA_BUNDLE"] = ""
+
 try:
     # Import the necessary modules
     from vllm.engine.arg_utils import EngineArgs
     from vllm.engine.async_llm_engine import AsyncLLMEngine
-    from orpheus_tts.engine_class import OrpheusModel
-    
+
     # Store the original from_engine_args method
     original_from_engine_args = AsyncLLMEngine.from_engine_args
     
     # Define a patched version that doesn't use disable_log_requests
     def patched_from_engine_args(engine_args, **kwargs):
         # Override the max_model_len in engine_args
-        engine_args.max_model_len = 100000
+        engine_args.max_model_len = 8192
         engine_args.gpu_memory_utilization = 0.9
         
         print(f"Patched from_engine_args called with max_model_len={engine_args.max_model_len}")
@@ -45,9 +55,17 @@ except Exception as e:
 print("Starting Orpheus TTS...")
 
 # Import the Gradio app
-import orpheus
+import orpheus_gradio
 
 # Actually run the Gradio app
 if __name__ == "__main__":
-    demo = orpheus.create_ui()
-    demo.launch(share=False)
+    demo = orpheus_gradio.create_ui()
+    demo.queue(
+        api_open=False
+    ).launch(
+        server_name="127.0.0.1",
+        server_port=7860,
+        allowed_paths=["./voice_profiles"],
+        ssl_verify=False,
+        share=False              # keep tunnels off for offline use
+    )
