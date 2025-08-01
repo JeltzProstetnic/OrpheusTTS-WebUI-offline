@@ -12,3 +12,6 @@ huggingface-hub>=0.20.0
 vllm>=0.3.0
 orpheus-speech
 transformers
+
+# NEW: Add faster-whisper for transcription
+faster-whisper>=1.1.0

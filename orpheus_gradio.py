@@ -24,6 +24,9 @@ import gradio as gr
 import torch
 from orpheus_tts import OrpheusModel
 
+# Import our new transcription service
+from audio_transcriber import get_transcriber
+
 # ------------- Logging ----------------------------------------------------
 logging.basicConfig(
     level=logging.INFO,
@@ -39,6 +42,12 @@ PROFILE_DIR.mkdir(exist_ok=True)
 
 # built-in voices shipped with finetune-prod (English variant)
 BUILTIN_VOICES = ["tara", "leah", "jess", "leo", "dan", "mia", "zac", "zoe"]
+
+# Supported transcription languages
+TRANSCRIPTION_LANGUAGES = [
+    ("English", "en"),
+    ("German", "de")
+]
 
 # ------------- Global state ----------------------------------------------
 _model: OrpheusModel | None = None
@@ -130,6 +139,43 @@ class VoiceCloner:
 
 cloner = VoiceCloner()
 
+
+# ------------- NEW: Auto-transcription functions -------------------------
+
+def auto_transcribe_audio(
+        audio_file: str | None,
+        language: str,
+) -> tuple[str, str]:
+    """
+    Auto-transcribe uploaded audio using faster-whisper.
+
+    Returns:
+        tuple: (transcribed_text, status_message)
+    """
+    if not audio_file:
+        return "", "⚠️ Please upload an audio file first."
+
+    if not os.path.exists(audio_file):
+        return "", "⚠️ Audio file not found."
+
+    try:
+        transcriber = get_transcriber()
+        log.info(f"Auto-transcribing audio: {audio_file} (language: {language})")
+
+        start_time = time.perf_counter()
+        transcript, confidence = transcriber.transcribe_audio(audio_file, language)
+        duration = time.perf_counter() - start_time
+
+        status = f"✅ Transcribed in {duration:.1f}s (confidence: {confidence:.1%})"
+
+        if confidence < 0.5:
+            status += " ⚠️ Low confidence - please verify accuracy"
+
+        return transcript, status
+
+    except Exception as e:
+        log.error(f"Auto-transcription failed: {e}")
+        return "", f"❌ Transcription failed: {str(e)}"
 
 # ------------- Model load -------------------------------------------------
 def load_model(model_id: str = DEFAULT_MODEL_ID):
@@ -330,6 +376,7 @@ def create_ui() -> gr.Blocks:
 * Short-form & long-form TTS  
 * Zero-shot voice cloning from a short reference clip  
 * Works completely offline (vLLM + SNAC)  
+* **NEW**: Auto-transcription of reference audio (English/German)
 
 ___
 """,
@@ -404,10 +451,10 @@ ___
             with gr.Tab("Voice Cloning"):
                 gr.Markdown(
                     """
-### 1 ▪ Upload 5–10 s of clean speech  
-### 2 ▪ Optionally add the transcript (helps quality)  
-### 3 ▪ Name your new voice and **Save**  
-It will instantly appear in the voice selector in the other tabs.
+### 1 ▪ Upload 5–10 s of clean speech
+### 2 ▪ **Choose language** and click **"Auto-Transcribe"** to auto-fill transcript
+### 3 ▪ Or manually enter the transcript (optional but recommended)  
+### 4 ▪ Name your new voice and **Save**
 """
                 )
 
@@ -417,16 +464,45 @@ It will instantly appear in the voice selector in the other tabs.
                     type="filepath",
                     interactive=True,
                 )
+
+                # NEW: Auto-transcription controls
+                with gr.Row():
+                    transcribe_lang = gr.Dropdown(
+                        label="Transcription Language",
+                        choices=TRANSCRIPTION_LANGUAGES,
+                        value="en",
+                        interactive=True,
+                    )
+                    btn_transcribe = gr.Button(
+                        "🎤 Auto-Transcribe",
+                        variant="secondary",
+                        size="sm"
+                    )
+
+                # Status message for transcription
+                transcribe_status = gr.Markdown(
+                    value="💡 Upload audio and click 'Auto-Transcribe' to auto-fill the transcript field below."
+                )
+
                 ref_text = gr.Textbox(
                     label="Transcript (optional but recommended)",
                     placeholder="Exact words spoken in the clip…",
+                    lines=3,
                 )
                 voice_name = gr.Textbox(
                     label="Voice profile name",
                     placeholder="e.g. john_custom, narrator_female",
                 )
+
                 btn_save = gr.Button("Save voice profile", variant="primary")
                 save_msg = gr.Markdown()
+
+                # Wire up the auto-transcription functionality
+                btn_transcribe.click(
+                    auto_transcribe_audio,
+                    inputs=[ref_audio, transcribe_lang],
+                    outputs=[ref_text, transcribe_status],
+                )
 
                 # We'll update *all* dropdowns when a new profile is added
                 def _update_dd(new_choices, val):
