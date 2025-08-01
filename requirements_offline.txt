@@ -1,14 +1,21 @@
+# Core dependencies
 torch>=2.0.0
 torchaudio>=2.0.0
 transformers>=4.30.0
 accelerate>=0.20.0
 gradio==5.34
 pydantic>=2.11,<3.0
-snac>=1.0.0
-librosa>=0.10.0
-soundfile>=0.12.0
 numpy>=1.24.0
 huggingface-hub>=0.20.0
+
+# Orpheus dependencies
 vllm>=0.3.0
 orpheus-speech
-transformers
+snac>=1.0.0
+
+# Audio processing
+librosa>=0.10.0
+soundfile>=0.12.0
+
+# OpenAudio S1-Mini doesn't need additional heavy dependencies
+# It works with standard transformers and torch

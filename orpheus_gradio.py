@@ -1,457 +1,393 @@
 #!/usr/bin/env python3
 """
-Offline Orpheus-TTS WebUI with Zero-Shot Voice Cloning
-=====================================================
-
-• Standard TTS generation (short text & long-form)
-• Reference-audio upload ➜ custom voice profile
-• Profiles are persisted in ./voice_profiles and are selectable like the built-in voices
-• Works fully offline / air-gapped (respects the env-vars set in launch_offline.sh)
+Multi-Model TTS WebUI supporting both Orpheus and Fish-Speech
 """
-
-from __future__ import annotations
-
 import asyncio
 import logging
 import os
-import re
 import time
 import wave
 from pathlib import Path
-from typing import List
+from typing import Dict, List, Optional, Tuple, Any
 
 import gradio as gr
 import torch
+
+# Import model wrappers
+from model_config import ModelManager, setup_openaudio_environment, setup_orpheus_environment
+from openaudio_s1_mini_wrapper import OpenAudioS1MiniModel
+
+# Import existing Orpheus components
 from orpheus_tts import OrpheusModel
+from snac import SNAC
 
-# ------------- Logging ----------------------------------------------------
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s │ %(levelname)7s │ %(message)s",
-)
-log = logging.getLogger("orpheus_ui")
+# Setup logging
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("multi_model_ui")
 
-# ------------- Constants --------------------------------------------------
-MODEL_SR = 24_000
-DEFAULT_MODEL_ID = "checkpoints/orpheus-3b-0.1-ft"
+# Constants
 PROFILE_DIR = Path("voice_profiles")
 PROFILE_DIR.mkdir(exist_ok=True)
 
-# built-in voices shipped with finetune-prod (English variant)
-BUILTIN_VOICES = ["tara", "leah", "jess", "leo", "dan", "mia", "zac", "zoe"]
 
-# ------------- Global state ----------------------------------------------
-_model: OrpheusModel | None = None
+class MultiModelTTS:
+    """Manager for multiple TTS models"""
 
-log.info("Gradio Version="+gr.__version__)
+    def __init__(self):
+        self.model_manager = ModelManager()
+        self.current_model = None
+        self.current_model_id = None
+        self.loaded_models: Dict[str, Any] = {}
 
-# ------------- Voice-cloning helper --------------------------------------
-class VoiceCloner:
-    """
-    Very small wrapper around hubertsiuzdak/snac_24khz for reference-audio embedding.
-    """
+    def load_model(self, model_id: str):
+        """Load a specific model"""
+        if self.current_model_id == model_id and self.current_model is not None:
+            return  # Model already loaded
 
-    def __init__(self, device: str = "cuda" if torch.cuda.is_available() else "cpu"):
-        from snac import SNAC  # local import to keep env clean
+        config = self.model_manager.get_model_config(model_id)
+        if not config:
+            raise ValueError(f"Unknown model: {model_id}")
 
-        log.info("Loading SNAC voice-encoder on %s …", device)
-        self.device = device
-        self.snac = SNAC.from_pretrained("hubertsiuzdak/snac_24khz").eval().to(device)
+        log.info(f"Loading model: {config.name}")
 
-    # ---------- reference audio ➜ discrete codes -------------------------
-    def encode(self, wav_path: str | Path) -> List[int]:
-        import librosa
-        import numpy as np
+        # Cleanup current model
+        if self.current_model is not None:
+            self._cleanup_current_model()
 
-        audio, _sr = librosa.load(str(wav_path), sr=24_000, mono=True)
-        audio = audio / np.max(np.abs(audio))
-        tensor = torch.from_numpy(audio).unsqueeze(0).unsqueeze(0).to(self.device)
+        # Load new model
+        if config.model_type == "orpheus":
+            setup_orpheus_environment()
+            self.current_model = OrpheusModel(model_name=config.checkpoint_path)
+        elif config.model_type == "openaudio-s1-mini":
+            setup_openaudio_environment()
+            self.current_model = OpenAudioS1MiniModel(model_name=config.checkpoint_path)
+        else:
+            raise ValueError(f"Unsupported model type: {config.model_type}")
 
-        with torch.inference_mode():
-            codes_multi = self.snac.encode(tensor)  # tuple of 3 codebooks
+        self.current_model_id = model_id
+        log.info(f"Model {config.name} loaded successfully")
 
-        codes: List[int] = []
-        # For debugging - can be removed in production
-        print(f"Number of codebooks: {len(codes_multi)}")
-        for idx, codebook in enumerate(codes_multi):
-            print(f"Codebook {idx} shape: {codebook.shape}")
+    def _cleanup_current_model(self):
+        """Clean up current model resources"""
+        if hasattr(self.current_model, 'cleanup'):
+            self.current_model.cleanup()
+        del self.current_model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
-        # SNAC 24kHz returns 3 codebooks with different temporal rates: 12, 23, 47 Hz
-        # Based on Orpheus configuration with 8192 token vocabulary
-        num_base_tokens = codes_multi[0].shape[1]  # Base temporal dimension
+    def generate_speech(self, model_id: str, **kwargs):
+        """Generate speech using specified model"""
+        self.load_model(model_id)
+        return self.current_model.generate_speech(**kwargs)
 
-        for i in range(num_base_tokens):
-            # Base level codebook (12 Hz rate)
-            # Offset by 128_266 to fit within Orpheus vocabulary range
-            codes.append(int(codes_multi[0][0, i]) + 128_266)
-
-            # Second level codebook (23 Hz rate, ~2x base rate)
-            if len(codes_multi) > 1:
-                # Access correct dimension [1] not [2] - SNAC outputs 2D tensors (batch, time)
-                second_idx = min(i * 2, codes_multi[1].shape[1] - 1)
-                codes.append(
-                    int(codes_multi[1][0, second_idx])
-                    + 128_266 + 4_096  # Additional offset for second level
-                )
-
-            # Third level codebook (47 Hz rate, ~4x base rate)
-            if len(codes_multi) > 2:
-                # Access correct dimension [1] not [2] - SNAC outputs 2D tensors (batch, time)
-                third_idx = min(i * 4, codes_multi[2].shape[1] - 1)
-                codes.append(
-                    int(codes_multi[2][0, third_idx])
-                    + 128_266 + 8_192  # Additional offset for third level
-                )
-        return codes
-
-    # ---------- serialization helpers ----------------------------------
-    @staticmethod
-    def _profile_path(voice_name: str) -> Path:
-        return PROFILE_DIR / f"{voice_name}.txt"
-
-    def save_profile(
-        self, voice_name: str, codes: List[int], transcript: str = ""
-    ) -> None:
-        with self._profile_path(voice_name).open("w") as f:
-            f.write(transcript + "\n")
-            f.write(" ".join(map(str, codes)))
-
-    def load_all_profiles(self) -> dict[str, tuple[list[int], str]]:
-        profiles: dict[str, tuple[list[int], str]] = {}
-        for f in PROFILE_DIR.glob("*.txt"):
-            voice = f.stem
-            codes_str = f.read_text().splitlines()
-            transcript = codes_str[0] if codes_str else ""
-            codes = list(map(int, codes_str[1].split())) if len(codes_str) > 1 else []
-            if codes:
-                profiles[voice] = (codes, transcript)
-        return profiles
+    def get_model_type(self, model_id: str) -> str:
+        """Get model type for UI adjustments"""
+        config = self.model_manager.get_model_config(model_id)
+        return config.model_type if config else "unknown"
 
 
-cloner = VoiceCloner()
+# Global model manager
+tts_manager = MultiModelTTS()
 
 
-# ------------- Model load -------------------------------------------------
-def load_model(model_id: str = DEFAULT_MODEL_ID):
-    global _model
-    if _model is None:
-        log.info("Loading Orpheus model: %s", model_id)
-        _model = OrpheusModel(model_name=model_id)
-    return _model
+def create_voice_profile_fish_speech(
+        ref_audio: str,
+        ref_text: str,
+        custom_name: str,
+        model_id: str
+):
+    """Create voice profile for Fish-Speech models"""
+    if not ref_audio or not custom_name.strip():
+        return gr.Dropdown(), "⚠️ Please provide audio and name."
+
+    try:
+        # Ensure Fish-Speech model is loaded
+        tts_manager.load_model(model_id)
+
+        # Save voice profile (Fish-Speech uses different encoding)
+        profile_path = PROFILE_DIR / f"{custom_name}.txt"
+        with profile_path.open("w") as f:
+            f.write(f"{ref_text}\n")
+            f.write(f"ref_audio:{ref_audio}\n")
+            f.write(f"model_type:fish-speech\n")
+
+        # Refresh voice list
+        voices = get_available_voices()
+
+        return (
+            gr.Dropdown(choices=voices, value=custom_name),
+            f"✅ Voice '{custom_name}' saved for Fish-Speech."
+        )
+
+    except Exception as e:
+        log.error(f"Voice profile creation failed: {e}")
+        return gr.Dropdown(), f"❌ Error: {str(e)}"
 
 
-# ------------- Utility ----------------------------------------------------
-def _write_stream_to_wav(
-    audio_stream, wav_path: str | Path, sr: int = MODEL_SR
-) -> float:
-    """Save generator<bytes> to wav, return seconds of audio."""
+def generate_tts(
+        text: str,
+        model_id: str,
+        voice: str,
+        temperature: float,
+        top_p: float,
+        rep_penalty: float,
+        max_tokens: int,
+):
+    """Generate TTS with selected model"""
+    if not text.strip():
+        return None, "✋ Please enter some text."
+
+    try:
+        start_time = time.perf_counter()
+
+        # Load voice profile if custom voice selected
+        reference_audio = None
+        reference_text = None
+
+        if voice and voice not in ["Random", "Default"]:
+            profile_path = PROFILE_DIR / f"{voice}.txt"
+            if profile_path.exists():
+                with profile_path.open("r") as f:
+                    lines = f.read().strip().split('\n')
+                    if len(lines) >= 2:
+                        reference_text = lines[0]
+                        for line in lines[1:]:
+                            if line.startswith("ref_audio:"):
+                                reference_audio = line.split(":", 1)[1]
+                                break
+
+        # Generate speech
+        model_type = tts_manager.get_model_type(model_id)
+
+        if model_type == "fish-speech":
+            stream = tts_manager.generate_speech(
+                model_id=model_id,
+                prompt=text,
+                voice=voice,
+                temperature=temperature,
+                top_p=top_p,
+                repetition_penalty=rep_penalty,
+                max_tokens=max_tokens,
+                reference_audio=reference_audio,
+                reference_text=reference_text
+            )
+        else:  # orpheus
+            stream = tts_manager.generate_speech(
+                model_id=model_id,
+                prompt=text,
+                voice=voice,
+                temperature=temperature,
+                top_p=top_p,
+                repetition_penalty=rep_penalty,
+                max_tokens=max_tokens
+            )
+
+        # Save output
+        wav_out = Path(f"output_{int(time.time())}.wav")
+        duration = write_stream_to_wav(stream, wav_out)
+
+        elapsed = time.perf_counter() - start_time
+        msg = f"✅ Generated {duration:.2f}s audio in {elapsed:.1f}s using {model_id}"
+
+        return str(wav_out), msg
+
+    except Exception as e:
+        log.error(f"TTS generation failed: {e}")
+        return None, f"❌ Error: {str(e)}"
+
+
+def write_stream_to_wav(audio_stream, wav_path: Path, sr: int = 24000) -> float:
+    """Write audio stream to WAV file"""
     with wave.open(str(wav_path), "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(sr)
+
         total_frames = 0
         for chunk in audio_stream:
             frames = len(chunk) // (wf.getsampwidth() * wf.getnchannels())
             total_frames += frames
             wf.writeframes(chunk)
+
     return total_frames / sr
 
 
-# ---------------- Short-form generation -----------------------------------
-def generate_clip(
-    text: str,
-    voice: str,
-    temperature: float,
-    top_p: float,
-    rep_penalty: float,
-    max_tokens: int,
-):
-    if not text.strip():
-        return None, "✋ Please enter some text."
+def get_available_voices() -> List[str]:
+    """Get list of available voice profiles"""
+    voices = ["Random", "Default"]
 
-    mdl = load_model()
-    start = time.perf_counter()
-    stream = mdl.generate_speech(
-        prompt=text,
-        voice=voice,
-        temperature=temperature,
-        top_p=top_p,
-        repetition_penalty=rep_penalty,
-        max_tokens=max_tokens,
-    )
-    wav_out = Path(f"output_{int(time.time())}.wav")
-    duration = _write_stream_to_wav(stream, wav_out)
-    msg = f"✅ Generated {duration:.2f}s audio in {time.perf_counter()-start:.1f}s."
-    return str(wav_out), msg
+    for profile_file in PROFILE_DIR.glob("*.txt"):
+        voices.append(profile_file.stem)
+
+    return voices
 
 
-# ---------------- Long-form helper ----------------------------------------
-_sentence_split = re.compile(r"(?<=[.!?])\s+")
+def on_model_change(model_id: str):
+    """Handle model selection change"""
+    config = tts_manager.model_manager.get_model_config(model_id)
+    if config:
+        model_info = f"**Model:** {config.name}\n**Type:** {config.model_type}\n**Memory:** {config.memory_requirement}"
+        return gr.Markdown(value=model_info)
+    return gr.Markdown(value="Model information not available")
 
 
-def _chunk_text(txt: str, max_len: int = 300) -> List[str]:
-    txt = re.sub(r"\s+", " ", txt)
-    sentences = _sentence_split.split(txt)
-    out, cur = [], ""
-    for s in sentences:
-        if len(cur) + len(s) > max_len and cur:
-            out.append(cur.strip())
-            cur = s
-        else:
-            cur += " " + s if cur else s
-    if cur:
-        out.append(cur.strip())
-    return out
+def create_ui():
+    """Create the multi-model Gradio interface"""
 
+    # Get available models
+    available_models = tts_manager.model_manager.get_available_models()
+    if not available_models:
+        raise RuntimeError("No models found! Please check your model checkpoints.")
 
-async def _generate_chunk_async(
-    chunk: str, voice: str, params: dict, idx: int, tmpdir: Path, sem: asyncio.Semaphore
-):
-    async with sem:
-        mdl = load_model()
-        loop = asyncio.get_running_loop()
-        stream = await loop.run_in_executor(
-            None,
-            lambda: mdl.generate_speech(chunk, voice=voice, **params),
-        )
-        wav_fp = tmpdir / f"chunk_{idx}.wav"
-        _write_stream_to_wav(stream, wav_fp)
-        return wav_fp
-
-
-def generate_long_form(
-    text: str,
-    voice: str,
-    temperature: float,
-    top_p: float,
-    rep_penalty: float,
-    max_tokens: int,
-    chunk_batch: int,
-    progress: gr.Progress = gr.Progress(track_tqdm=True),
-):
-    if not text.strip():
-        return None, "✋ Please paste some text."
-
-    tmpdir = Path(f"longform_{int(time.time())}")
-    tmpdir.mkdir(exist_ok=True)
-
-    chunks = _chunk_text(text)
-    params = dict(
-        temperature=temperature,
-        top_p=top_p,
-        repetition_penalty=rep_penalty,
-        max_tokens=max_tokens,
-    )
-
-    async def runner():
-        sem = asyncio.Semaphore(chunk_batch)
-        tasks = [
-            _generate_chunk_async(c, voice, params, i, tmpdir, sem)
-            for i, c in enumerate(chunks)
-        ]
-        wav_parts = await asyncio.gather(*tasks)
-        # concat
-        out_fp = tmpdir.with_suffix(".wav")
-        with wave.open(str(out_fp), "wb") as out_w:
-            out_w.setnchannels(1)
-            out_w.setsampwidth(2)
-            out_w.setframerate(MODEL_SR)
-            for fp in sorted(wav_parts, key=lambda p: int(p.stem.split("_")[1])):
-                with wave.open(str(fp), "rb") as w:
-                    out_w.writeframes(w.readframes(w.getnframes()))
-        # cleanup
-        for fp in wav_parts:
-            fp.unlink(missing_ok=True)
-        tmpdir.rmdir()
-        return str(out_fp)
-
-    out_file = asyncio.run(runner())
-    return out_file, f"✅ Finished. Saved to {out_file}"
-
-
-# ------------- Voice-profile routes --------------------------------------
-def _refresh_voice_list() -> List[str]:
-    profiles = cloner.load_all_profiles()
-    return BUILTIN_VOICES + sorted(profiles.keys())
-
-
-def create_voice_profile(
-    ref_audio: tuple[int, list] | str | None,
-    ref_text: str,
-    custom_name: str,
-):
-    if ref_audio is None:
-        return (
-            gr.Dropdown(),
-            "⚠️ Please upload reference audio.",
-        )
-    if not custom_name.strip():
-        return gr.Dropdown(), "⚠️ Enter a name for the voice."
-
-    # When type='filepath', gr.Audio returns a string path:
-    if isinstance(ref_audio, str):
-        wav_path = ref_audio
-    else:  # if numpy (type="numpy") – save temp wav
-        import soundfile as sf
-
-        sr, arr = ref_audio
-        wav_path = f"tmp_{int(time.time())}.wav"
-        sf.write(wav_path, arr, sr)
-
-    codes = cloner.encode(wav_path)
-    cloner.save_profile(custom_name, codes, ref_text)
-    voices = _refresh_voice_list()
-    log.info("Saved profile %s (%d codes).", custom_name, len(codes))
-
-    # Clean temp file if created
-    if not isinstance(ref_audio, str):
-        Path(wav_path).unlink(missing_ok=True)
-
-    return (
-        gr.Dropdown(choices=voices, value=custom_name),
-        f"✅ Voice “{custom_name}” saved. You can now select it in the voice list.",
-    )
-
-
-# ------------- UI ---------------------------------------------------------
-def create_ui() -> gr.Blocks:
-    voices_initial = _refresh_voice_list()
+    initial_voices = get_available_voices()
 
     with gr.Blocks(
-        title="Offline Orpheus TTS with Voice Cloning",
-        theme=gr.themes.Default(),
+            title="Multi-Model TTS WebUI",
+            theme=gr.themes.Default(),
     ) as demo:
-        gr.Markdown(
-            """
-# 🗣️ Orpheus TTS (Offline)
+        gr.Markdown("""
+        # 🎤 Multi-Model TTS WebUI
 
-**Features**
+        **Support for multiple TTS models:**
+        * Orpheus - High-quality neural TTS with vLLM
+        * Fish-Speech S1-Mini - Fast multilingual TTS
+        * Voice cloning and custom profiles
+        * Works completely offline
 
-* Short-form & long-form TTS  
-* Zero-shot voice cloning from a short reference clip  
-* Works completely offline (vLLM + SNAC)  
-
-___
-""",
-            elem_id="title",
-        )
+        ---
+        """)
 
         with gr.Tabs():
-            # --- TTS tab -------------------------------------------------
-            with gr.Tab("Standard TTS"):
-                txt_prompt = gr.Textbox(
-                    label="Input text",
-                    placeholder="Enter something for Orpheus to read…",
-                    lines=4,
-                )
+            # Main TTS Tab
+            with gr.Tab("🎵 Text-to-Speech"):
                 with gr.Row():
-                    dd_voice = gr.Dropdown(
-                        label="Voice",
-                        choices=voices_initial,
-                        value=voices_initial[0],
-                    )
-                    temp = gr.Slider(0.1, 1.5, value=0.7, label="Temperature")
-                    topp = gr.Slider(0.5, 1.0, value=0.9, label="Top-p")
-                rep_pen = gr.Slider(
-                    1.05, 2.0, value=1.1, step=0.05, label="Repetition penalty"
-                )
-                max_tok = gr.Slider(256, 4096, value=1024, step=128, label="Max tokens")
+                    with gr.Column(scale=2):
+                        model_selector = gr.Dropdown(
+                            label="Select Model",
+                            choices=list(available_models.keys()),
+                            value=list(available_models.keys())[0],
+                            interactive=True
+                        )
 
-                btn_gen = gr.Button("Generate", variant="primary")
-                out_audio = gr.Audio(label="Result", interactive=False)
-                out_msg = gr.Markdown()
+                        model_info = gr.Markdown(value="Select a model to see information")
 
-                btn_gen.click(
-                    generate_clip,
-                    inputs=[txt_prompt, dd_voice, temp, topp, rep_pen, max_tok],
-                    outputs=[out_audio, out_msg],
-                )
+                        text_input = gr.Textbox(
+                            label="Text to synthesize",
+                            placeholder="Enter text to convert to speech...",
+                            lines=4
+                        )
 
-            # --- Long-form tab -----------------------------------------
-            with gr.Tab("Long-form TTS"):
-                long_txt = gr.Textbox(
-                    label="Long text (essay / chapter…)",
-                    lines=12,
-                    placeholder="Paste long form content here…",
-                )
+                        voice_selector = gr.Dropdown(
+                            label="Voice",
+                            choices=initial_voices,
+                            value="Random"
+                        )
+
+                    with gr.Column(scale=1):
+                        gr.Markdown("### Generation Settings")
+
+                        temperature = gr.Slider(
+                            0.1, 1.5, value=0.7,
+                            label="Temperature"
+                        )
+
+                        top_p = gr.Slider(
+                            0.5, 1.0, value=0.9,
+                            label="Top-p"
+                        )
+
+                        rep_penalty = gr.Slider(
+                            1.0, 2.0, value=1.1, step=0.05,
+                            label="Repetition Penalty"
+                        )
+
+                        max_tokens = gr.Slider(
+                            256, 4096, value=1024, step=128,
+                            label="Max Tokens"
+                        )
+
+                generate_btn = gr.Button("🎵 Generate Speech", variant="primary")
+
                 with gr.Row():
-                    lf_voice = gr.Dropdown(
-                        label="Voice",
-                        choices=voices_initial,
-                        value=voices_initial[0],
-                    )
-                    batch = gr.Slider(
-                        1, 8, value=4, step=1, label="Parallel chunk batch size"
-                    )
-                ltemp = gr.Slider(0.1, 1.5, value=0.7, label="Temperature")
-                ltopp = gr.Slider(0.5, 1.0, value=0.9, label="Top-p")
-                lrep = gr.Slider(
-                    1.05, 2.0, value=1.1, step=0.05, label="Repetition penalty"
-                )
-                ltok = gr.Slider(512, 8192, value=4096, step=256, label="Max tokens")
+                    output_audio = gr.Audio(label="Generated Audio")
+                    output_message = gr.Markdown()
 
-                btn_long = gr.Button("Generate long-form", variant="primary")
-                lf_audio = gr.Audio(label="Result", interactive=False)
-                lf_msg = gr.Markdown()
+            # Voice Cloning Tab
+            with gr.Tab("👤 Voice Cloning"):
+                gr.Markdown("""
+                ### Create Custom Voice Profiles
+                Upload a 5-15 second audio sample to create a custom voice profile.
+                """)
 
-                btn_long.click(
-                    generate_long_form,
-                    inputs=[long_txt, lf_voice, ltemp, ltopp, lrep, ltok, batch],
-                    outputs=[lf_audio, lf_msg],
-                )
+                with gr.Row():
+                    with gr.Column():
+                        clone_model = gr.Dropdown(
+                            label="Model for Voice Cloning",
+                            choices=list(available_models.keys()),
+                            value=list(available_models.keys())[0]
+                        )
 
-            # --- Voice-cloning tab -------------------------------------
-            with gr.Tab("Voice Cloning"):
-                gr.Markdown(
-                    """
-### 1 ▪ Upload 5–10 s of clean speech  
-### 2 ▪ Optionally add the transcript (helps quality)  
-### 3 ▪ Name your new voice and **Save**  
-It will instantly appear in the voice selector in the other tabs.
-"""
-                )
+                        ref_audio = gr.Audio(
+                            label="Reference Audio",
+                            sources=["upload"],
+                            type="filepath"
+                        )
 
-                ref_audio = gr.Audio(
-                    label="Reference audio",
-                    sources=["upload"],
-                    type="filepath",
-                    interactive=True,
-                )
-                ref_text = gr.Textbox(
-                    label="Transcript (optional but recommended)",
-                    placeholder="Exact words spoken in the clip…",
-                )
-                voice_name = gr.Textbox(
-                    label="Voice profile name",
-                    placeholder="e.g. john_custom, narrator_female",
-                )
-                btn_save = gr.Button("Save voice profile", variant="primary")
-                save_msg = gr.Markdown()
+                        ref_text = gr.Textbox(
+                            label="Reference Text (what's spoken in the audio)",
+                            placeholder="Transcribe what is said in the audio..."
+                        )
 
-                # We'll update *all* dropdowns when a new profile is added
-                def _update_dd(new_choices, val):
-                    return gr.Dropdown(choices=new_choices, value=val)
+                        voice_name = gr.Textbox(
+                            label="Voice Profile Name",
+                            placeholder="e.g., my_voice, narrator_1"
+                        )
 
-                btn_save.click(
-                    create_voice_profile,
-                    inputs=[ref_audio, ref_text, voice_name],
-                    outputs=[dd_voice, save_msg],
-                )
-                #btn_save.click(
-                #    lambda *_: _refresh_voice_list(),
-                #    None,
-                #    lf_voice,
-                #)
+                        clone_btn = gr.Button("💾 Save Voice Profile", variant="primary")
 
-        gr.Markdown(
-            "<small>© 2025 Your-Offline-Fork | No telemetry, no internet calls</small>"
+                        clone_message = gr.Markdown()
+
+        # Event handlers
+        model_selector.change(
+            on_model_change,
+            inputs=[model_selector],
+            outputs=[model_info]
+        )
+
+        generate_btn.click(
+            generate_tts,
+            inputs=[
+                text_input, model_selector, voice_selector,
+                temperature, top_p, rep_penalty, max_tokens
+            ],
+            outputs=[output_audio, output_message]
+        )
+
+        clone_btn.click(
+            create_voice_profile_fish_speech,
+            inputs=[ref_audio, ref_text, voice_name, clone_model],
+            outputs=[voice_selector, clone_message]
+        )
+
+        # Initialize model info
+        demo.load(
+            on_model_change,
+            inputs=[model_selector],
+            outputs=[model_info]
         )
 
     return demo
 
 
-# ------------- Main -------------------------------------------------------
 if __name__ == "__main__":
-    ui = create_ui()
-    # Disable SSR to avoid the blank-page bug in Gradio 5.36+
-    ui.queue().launch(show_api=False, ssr_mode=False)
+    try:
+        ui = create_ui()
+        ui.queue().launch(
+            server_name="127.0.0.1",
+            server_port=7860,
+            show_api=False,
+            ssr_mode=False
+        )
+    except Exception as e:
+        log.error(f"Failed to launch UI: {e}")
+        raise
